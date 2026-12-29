@@ -1,4 +1,4 @@
-From f0e3c978320ff0474db4ba1cc293ce2191faadf1 Mon Sep 17 00:00:00 2001
+From 4229efa8e5dbd1d4fbad3a7f60a313105aa288da Mon Sep 17 00:00:00 2001
 From: Mashopy <eliasgheeraert@gmail.com>
 Date: Sat, 23 Aug 2025 07:15:29 +0200
 Subject: [PATCH] fastbootd: Always return false for GetDeviceLockStatus()

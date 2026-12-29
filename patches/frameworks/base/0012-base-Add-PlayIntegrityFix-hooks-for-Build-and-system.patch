@@ -1,0 +1,1191 @@
+From 9390a80cb4d0ab995fea8a25bf92b71505c7af19 Mon Sep 17 00:00:00 2001
+From: rio004 <riyon336@gmail.com>
+Date: Tue, 29 Dec 2026 13:40:20 +0000
+Subject: [PATCH 12/12] base: Add PlayIntegrityFix hooks for Build and system
+ property spoofing
+
+Reference: https://github.com/KOWX712/PlayIntegrityFix
+
+Co-authored-by: KOWX712 <leecc0503@gmail.com>
+Co-authored-by: Saikrishna1504 <saikrishna26918@gmail.com>
+Change-Id: Ia09d9fa9938b173b3ee6bf51f836fc99aae3c598
+---
+ core/java/android/os/SystemProperties.java    |  21 +
+ .../internal/util/PropImitationHooks.java     | 366 +++++++++--
+ .../util/extra/PropProviderManager.java       |  13 +-
+ core/jni/Android.bp                           |   1 +
+ core/jni/android_security_virtpif.cpp         | 575 ++++++++++++++++++
+ .../keystore2/AndroidKeyStoreSpi.java         |   3 -
+ 6 files changed, 929 insertions(+), 50 deletions(-)
+ create mode 100644 core/jni/android_security_virtpif.cpp
+
+diff --git a/core/java/android/os/SystemProperties.java b/core/java/android/os/SystemProperties.java
+index 18b207a42..d6f57cc2c 100644
+--- a/core/java/android/os/SystemProperties.java
++++ b/core/java/android/os/SystemProperties.java
+@@ -37,6 +37,8 @@ import java.security.NoSuchAlgorithmException;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.HashMap;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ /**
+  * Gives access to the system properties store.  The system properties
+@@ -76,6 +78,8 @@ public class SystemProperties {
+     private static final HashMap<String, MutableInt> sRoReads =
+             TRACK_KEY_ACCESS ? new HashMap<>() : null;
+ 
++    private static final Map<String, String> sSpoofProps = new ConcurrentHashMap<>();
++
+     private static void onKeyAccess(String key) {
+         if (!TRACK_KEY_ACCESS) return;
+ 
+@@ -148,6 +152,8 @@ public class SystemProperties {
+     @SystemApi
+     public static String get(@NonNull String key) {
+         if (TRACK_KEY_ACCESS) onKeyAccess(key);
++        String spoofed = sSpoofProps.get(key);
++        if (spoofed != null) return spoofed;
+         return native_get(key);
+     }
+ 
+@@ -164,6 +170,8 @@ public class SystemProperties {
+     @SystemApi
+     public static String get(@NonNull String key, @Nullable String def) {
+         if (TRACK_KEY_ACCESS) onKeyAccess(key);
++        String spoofed = sSpoofProps.get(key);
++        if (spoofed != null) return spoofed;
+         return native_get(key, def);
+     }
+ 
+@@ -217,6 +225,19 @@ public class SystemProperties {
+         return native_get_boolean(key, def);
+     }
+ 
++    /** @hide */
++    public static void setSpoofProps(@Nullable Map<String, String> props) {
++        sSpoofProps.clear();
++        if (props != null && !props.isEmpty()) {
++            sSpoofProps.putAll(props);
++        }
++    }
++
++    /** @hide */
++    public static void clearSpoofProps() {
++        sSpoofProps.clear();
++    }
++
+     /**
+      * Set the value for the given {@code key} to {@code val}.
+      *
+diff --git a/core/java/com/android/internal/util/PropImitationHooks.java b/core/java/com/android/internal/util/PropImitationHooks.java
+index 04802ca85..3c42c4acc 100644
+--- a/core/java/com/android/internal/util/PropImitationHooks.java
++++ b/core/java/com/android/internal/util/PropImitationHooks.java
+@@ -31,12 +31,17 @@ import android.text.TextUtils;
+ import android.util.Log;
+ 
+ import com.android.internal.R;
++import com.android.internal.util.extra.IPropProvider;
+ import com.android.internal.util.extra.PropProviderManager;
+ 
+ import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
+ import java.util.Arrays;
++import java.util.HashMap;
+ import java.util.Locale;
+ import java.util.Map;
++import java.util.Objects;
+ 
+ /**
+  * @hide
+@@ -46,9 +51,6 @@ public class PropImitationHooks {
+     private static final String TAG = "PropImitationHooks";
+     private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
+ 
+-    private static final Boolean sDisableKeyAttestationBlock = SystemProperties.getBoolean(
+-            "persist.sys.pihooks.disable.gms_key_attestation_block", false);
+-
+     private static final String PACKAGE_FINSKY = "com.android.vending";
+     private static final String PACKAGE_GMS = "com.google.android.gms";
+     private static final String PROCESS_GMS_UNSTABLE = PACKAGE_GMS + ".unstable";
+@@ -57,7 +59,16 @@ public class PropImitationHooks {
+             "com.google.android.gms/.auth.uiflows.minutemaid.MinuteMaidActivity");
+ 
+     private static volatile String sProcessName;
+-    private static volatile boolean sIsGms, sIsFinsky, sIsPhotos;
++    private static volatile boolean sIsGms, sIsFinsky;
++
++    private static Field sFieldOffset;
++    private static Object sUnsafe;
++    private static Method sFieldGetOffset, sPutObject, sPutInt, sPutLong, sPutBoolean;
++
++    private static final Object sUnsafeLock = new Object();
++    private static boolean sUnsafeLookedUp;
++
++    private static native boolean nativeSpoofProperties(String[] keys, String[] values, boolean debug);
+ 
+     public static void setProps(Context context) {
+         final String packageName = context.getPackageName();
+@@ -72,7 +83,6 @@ public class PropImitationHooks {
+         sIsGms = packageName.equals(PACKAGE_GMS) && processName.equals(PROCESS_GMS_UNSTABLE);
+         sIsFinsky = packageName.equals(PACKAGE_FINSKY);
+ 
+-        /* Set Certified Properties for GMSCore */
+         if (sIsGms || sIsFinsky) {
+             if (!Process.isIsolated()) {
+                 setPlayIntegrityProps(context);
+@@ -82,46 +92,186 @@ public class PropImitationHooks {
+         }
+     }
+ 
++    private static Object coerceFieldValue(Class<?> type, String value) {
++        if (type == String.class) return value;
++        try {
++            if (type == Integer.TYPE) return Integer.parseInt(value);
++            if (type == Long.TYPE) return Long.parseLong(value);
++            if (type == Boolean.TYPE) return Boolean.parseBoolean(value);
++        } catch (Exception e) {
++            Log.w(TAG, "Couldn't convert '" + value + "' to " + type.getSimpleName());
++        }
++        return null;
++    }
++
+     private static void setPropValue(String key, String value) {
+         try {
+-            dlog("Setting prop " + key + " to " + value);
+-            Class clazz = Build.class;
++            Class<?> clazz = Build.class;
++            String fieldName = key;
++
+             if (key.startsWith("VERSION.")) {
+                 clazz = Build.VERSION.class;
+-                key = key.substring(8);
++                fieldName = key.substring(8);
+             }
+-            Field field = clazz.getDeclaredField(key);
++
++            Field field = clazz.getDeclaredField(fieldName);
+             field.setAccessible(true);
+-            // Cast the value to int if it's an integer field, otherwise string.
+-            field.set(null, field.getType().equals(Integer.TYPE) ? Integer.parseInt(value) : value);
+-            field.setAccessible(false);
++            Object coerced = coerceFieldValue(field.getType(), value);
++            if (coerced == null) {
++                field.setAccessible(false);
++                return;
++            }
++            setStaticField(field, coerced);
+         } catch (Exception e) {
+             Log.e(TAG, "Failed to set prop " + key, e);
+         }
+     }
+ 
++    private static void setStaticField(Field field, Object value) throws Exception {
++        field.setAccessible(true);
++        try {
++            try {
++                field.set(null, value);
++            } catch (IllegalAccessException e) {
++                putStaticViaUnsafe(field, value);
++            }
++            Object now = field.get(null);
++            if (!Objects.equals(now, value)) {
++                putStaticViaUnsafe(field, value);
++                now = field.get(null);
++                if (!Objects.equals(now, value)) {
++                    throw new IllegalStateException("write to " + field.getName()
++                            + " did not stick (still " + now + ")");
++                }
++            }
++        } finally {
++            field.setAccessible(false);
++        }
++    }
++
++    private static boolean initUnsafe() {
++        synchronized (sUnsafeLock) {
++            if (sUnsafeLookedUp) {
++                return sUnsafe != null && sPutObject != null
++                        && (sFieldOffset != null || sFieldGetOffset != null);
++            }
++            sUnsafeLookedUp = true;
++            try {
++                Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
++                Object unsafe = null;
++                for (String name : new String[] { "theUnsafe", "THE_ONE" }) {
++                    try {
++                        Field f = unsafeClass.getDeclaredField(name);
++                        f.setAccessible(true);
++                        unsafe = f.get(null);
++                        if (unsafe != null) break;
++                    } catch (Throwable ignored) {
++                    }
++                }
++                if (unsafe == null) {
++                    try {
++                        unsafe = unsafeClass.getMethod("getUnsafe").invoke(null);
++                    } catch (Throwable ignored) {
++                    }
++                }
++                if (unsafe == null) {
++                    Log.w(TAG, "sun.misc.Unsafe instance unavailable");
++                    return false;
++                }
++                sPutObject = unsafeClass.getMethod("putObject",
++                        Object.class, long.class, Object.class);
++                sPutInt = unsafeClass.getMethod("putInt",
++                        Object.class, long.class, int.class);
++                sPutLong = unsafeClass.getMethod("putLong",
++                        Object.class, long.class, long.class);
++                try {
++                    sPutBoolean = unsafeClass.getMethod("putBoolean",
++                            Object.class, long.class, boolean.class);
++                } catch (NoSuchMethodException ignored) {
++                }
++                sUnsafe = unsafe;
++            } catch (Throwable t) {
++                Log.w(TAG, "Failed to resolve sun.misc.Unsafe: " + t);
++                sUnsafe = null;
++                return false;
++            }
++
++            try {
++                Field f = Field.class.getDeclaredField("offset");
++                f.setAccessible(true);
++                sFieldOffset = f;
++            } catch (Throwable ignored) {
++            }
++            if (sFieldOffset == null) {
++                try {
++                    Method m = Field.class.getDeclaredMethod("getOffset");
++                    m.setAccessible(true);
++                    sFieldGetOffset = m;
++                } catch (Throwable ignored) {
++                }
++            }
++            if (sFieldOffset == null && sFieldGetOffset == null) {
++                Log.w(TAG, "Unable to resolve java.lang.reflect.Field offset");
++                return false;
++            }
++            return true;
++        }
++    }
++
++    private static long fieldOffset(Field field) throws ReflectiveOperationException {
++        if (sFieldOffset != null) {
++            return ((Number) sFieldOffset.get(field)).longValue();
++        }
++        return ((Number) sFieldGetOffset.invoke(field)).longValue();
++    }
++
++    private static void putStaticViaUnsafe(Field field, Object value)
++            throws ReflectiveOperationException {
++        if (!initUnsafe()) {
++            throw new IllegalStateException("Unsafe fallback unavailable");
++        }
++        if (!Modifier.isStatic(field.getModifiers())) {
++            throw new IllegalArgumentException(field.getName() + " is not static");
++        }
++        Object base = field.getDeclaringClass();
++        long offset = fieldOffset(field);
++        Class<?> type = field.getType();
++        if (!type.isPrimitive()) {
++            sPutObject.invoke(sUnsafe, base, offset, value);
++        } else if (type == int.class) {
++            sPutInt.invoke(sUnsafe, base, offset, ((Number) value).intValue());
++        } else if (type == long.class) {
++            sPutLong.invoke(sUnsafe, base, offset, ((Number) value).longValue());
++        } else if (type == boolean.class && sPutBoolean != null) {
++            sPutBoolean.invoke(sUnsafe, base, offset, (Boolean) value);
++        } else {
++            throw new IllegalArgumentException("Unsupported static type " + type);
++        }
++    }
++
+     private static void setPlayIntegrityProps(Context context) {
+-        // Guard: isolated processes cannot access content providers (Settings.*).
+         if (Process.isIsolated()) {
+             dlog("Skipping setPlayIntegrityProps in isolated process");
+             return;
+         }
+ 
+-        final Map<String, String> certifiedProps =
+-                PropProviderManager.getProvider(context).getProps();
++        IPropProvider provider = PropProviderManager.getProvider(context);
++        Map<String, String> certifiedProps = new HashMap<>(provider.getProps());
+         if (certifiedProps.isEmpty()) {
+             dlog("Certified props are not set or spoofing is disabled");
+             return;
+         }
+ 
++        expandFingerprint(certifiedProps);
++
+         final boolean was = isGmsAddAccountActivityOnTop();
+         final TaskStackListener taskStackListener = new TaskStackListener() {
+             @Override
+             public void onTaskStackChanged() {
+                 final boolean is = isGmsAddAccountActivityOnTop();
+                 if (is ^ was) {
+-                    dlog("GmsAddAccountActivityOnTop is:" + is + " was:" + was +
+-                            ", killing myself!"); // process will restart automatically later
++                    dlog("GmsAddAccountActivityOnTop is:" + is + " was:" + was
++                            + ", killing myself!");
+                     Process.killProcess(Process.myPid());
+                 }
+             }
+@@ -129,7 +279,8 @@ public class PropImitationHooks {
+ 
+         if (!was) {
+             dlog("Spoofing build for GMS / Finsky");
+-            certifiedProps.forEach((PropImitationHooks::setPropValue));
++            certifiedProps.forEach(PropImitationHooks::setPropValue);
++            applySpoofSystemProps(certifiedProps);
+         } else {
+             dlog("Skip spoofing build for GMS / Finsky, because GmsAddAccountActivityOnTop");
+         }
+@@ -141,6 +292,145 @@ public class PropImitationHooks {
+         }
+     }
+ 
++    private static String getFieldValue(Map<String, String> props, String key) {
++        String value = props.get(key);
++        if (value != null && !value.isEmpty()) return value;
++        return props.get("VERSION." + key);
++    }
++
++    private static void putMapped(Map<String, String> out, Map<String, String> props,
++            String sourceKey, String targetKey) {
++        putIfPresent(out, targetKey, getFieldValue(props, sourceKey));
++    }
++
++    private static void putIfPresent(Map<String, String> out, String key, String value) {
++        if (value != null && !value.isEmpty()) {
++            out.put(key, value);
++        }
++    }
++
++    private static void expandFingerprint(Map<String, String> props) {
++        String fingerprint = props.get("FINGERPRINT");
++        if (fingerprint == null || fingerprint.isEmpty()) return;
++
++        String[] parts = fingerprint.split("[/:]");
++        if (parts.length < 8) return;
++
++        String[] keys = {
++                "BRAND", "PRODUCT", "DEVICE", "VERSION.RELEASE",
++                "ID", "VERSION.INCREMENTAL", "TYPE", "TAGS"
++        };
++        for (int i = 0; i < keys.length; i++) {
++            String value = parts[i];
++            if (value == null || value.isEmpty()) continue;
++            if ("VERSION.RELEASE".equals(keys[i]) && "CANARY".equalsIgnoreCase(value)) {
++                value = Build.VERSION.RELEASE;
++            }
++            props.put(keys[i], value);
++        }
++    }
++
++    private static void applySpoofSystemProps(Map<String, String> props) {
++        Map<String, String> out = new HashMap<>();
++
++        for (Map.Entry<String, String> entry : props.entrySet()) {
++            String key = entry.getKey();
++            if (key.contains(".") || key.startsWith("*")) {
++                out.put(key, entry.getValue());
++            }
++        }
++
++        putIfPresent(out, "init.svc.adbd", "stopped");
++        putIfPresent(out, "sys.usb.state", "mtp");
++        putIfPresent(out, "sys.usb.config", "mtp");
++        putIfPresent(out, "persist.sys.usb.config", "mtp");
++
++        putMapped(out, props, "FINGERPRINT", "ro.build.fingerprint");
++        putMapped(out, props, "ID", "ro.build.id");
++        putMapped(out, props, "ID", "ro.build.display.id");
++        putMapped(out, props, "DEVICE", "ro.product.device");
++        putMapped(out, props, "PRODUCT", "ro.product.name");
++        putMapped(out, props, "PRODUCT", "ro.build.product");
++        putMapped(out, props, "BRAND", "ro.product.brand");
++        putMapped(out, props, "MODEL", "ro.product.model");
++        putMapped(out, props, "MANUFACTURER", "ro.product.manufacturer");
++        putMapped(out, props, "MANUFACTURER", "ro.product.vendor.manufacturer");
++        putMapped(out, props, "BRAND", "ro.product.vendor.brand");
++        putMapped(out, props, "DEVICE", "ro.product.vendor.device");
++        putMapped(out, props, "PRODUCT", "ro.product.vendor.name");
++        putMapped(out, props, "MODEL", "ro.product.vendor.model");
++        putMapped(out, props, "MANUFACTURER", "ro.product.odm.manufacturer");
++        putMapped(out, props, "BRAND", "ro.product.odm.brand");
++        putMapped(out, props, "DEVICE", "ro.product.odm.device");
++        putMapped(out, props, "PRODUCT", "ro.product.odm.name");
++        putMapped(out, props, "MODEL", "ro.product.odm.model");
++        putMapped(out, props, "RELEASE", "ro.build.version.release");
++        putMapped(out, props, "INCREMENTAL", "ro.build.version.incremental");
++        putMapped(out, props, "TYPE", "ro.build.type");
++        putMapped(out, props, "TAGS", "ro.build.tags");
++        putMapped(out, props, "SDK_INT", "ro.build.version.sdk");
++        putMapped(out, props, "HARDWARE", "ro.hardware");
++
++        String[] partitions = {
++                "vendor", "odm", "product", "system", "system_ext",
++                "system_dlkm", "bootimage", "vendor_dlkm", "odm_dlkm"
++        };
++        for (String partition : partitions) {
++            putMapped(out, props, "FINGERPRINT", "ro." + partition + ".build.fingerprint");
++        }
++        for (String partition : partitions) {
++            putMapped(out, props, "ID", "ro." + partition + ".build.id");
++        }
++        for (String partition : partitions) {
++            putMapped(out, props, "TYPE", "ro." + partition + ".build.type");
++        }
++        for (String partition : partitions) {
++            putMapped(out, props, "TAGS", "ro." + partition + ".build.tags");
++        }
++
++        String[] patchProps = {
++                "ro.build.version.security_patch",
++                "ro.vendor.build.security_patch",
++                "ro.system.build.security_patch",
++                "ro.product.build.security_patch",
++                "ro.odm.build.security_patch",
++                "ro.system_ext.build.security_patch",
++                "ro.odm_dlkm.build.security_patch",
++                "ro.vendor_dlkm.build.security_patch",
++                "ro.system_dlkm.build.security_patch",
++                "ro.bootimage.build.security_patch",
++        };
++        for (String prop : patchProps) {
++            putMapped(out, props, "SECURITY_PATCH", prop);
++        }
++
++        String initialSdk = getFieldValue(props, "DEVICE_INITIAL_SDK_INT");
++        if (initialSdk != null && !initialSdk.isEmpty()) {
++            putIfPresent(out, "ro.board.first_api_level", "32");
++            out.put("ro.product.first_api_level", initialSdk);
++        }
++
++        SystemProperties.setSpoofProps(out);
++
++        if (!out.isEmpty()) {
++            String[] keys = new String[out.size()];
++            String[] values = new String[out.size()];
++            int idx = 0;
++            for (Map.Entry<String, String> entry : out.entrySet()) {
++                keys[idx] = entry.getKey();
++                values[idx] = entry.getValue();
++                idx++;
++            }
++            nativeSpoofProperties(keys, values, DEBUG);
++        }
++    }
++
++    private static boolean isCallerPlayIntegrity() {
++        return Arrays.stream(Thread.currentThread().getStackTrace())
++                .map(StackTraceElement::getClassName)
++                .anyMatch(name -> name.toLowerCase(Locale.US).contains("droidguard"));
++    }
++
+     private static boolean isGmsAddAccountActivityOnTop() {
+         try {
+             final ActivityTaskManager.RootTaskInfo focusedTask =
+@@ -158,36 +448,20 @@ public class PropImitationHooks {
+             return false;
+         }
+ 
+-        // GMS doesn't have MANAGE_ACTIVITY_TASKS permission
+         final int callingUid = Binder.getCallingUid();
+-        final int gmsUid;
+-        try {
+-            gmsUid = context.getPackageManager().getApplicationInfo(PACKAGE_GMS, 0).uid;
+-            dlog("shouldBypassTaskPermission: gmsUid:" + gmsUid + " callingUid:" + callingUid);
+-        } catch (Exception e) {
+-            Log.e(TAG, "shouldBypassTaskPermission: unable to get gms uid", e);
+-            return false;
+-        }
+-        return gmsUid == callingUid;
+-    }
+-
+-    private static boolean isCallerPlayIntegrity() {
+-        return Arrays.stream(Thread.currentThread().getStackTrace())
+-                .map(StackTraceElement::getClassName)
+-                .anyMatch(name -> name.toLowerCase(Locale.US).contains("droidguard"));
+-    }
+-
+-    public static void onEngineGetCertificateChain() {
+-        if (sDisableKeyAttestationBlock) {
+-            dlog("Key attestation blocking is disabled by user");
+-            return;
+-        }
+-
+-        // Check stack for Play Integrity
+-        if (isCallerPlayIntegrity()) {
+-            dlog("Blocked key attestation for play integrity");
+-            throw new UnsupportedOperationException();
++        String[] packages = context.getPackageManager().getPackagesForUid(callingUid);
++        if (packages != null) {
++            for (String pkg : packages) {
++                if (PACKAGE_GMS.equals(pkg) || PACKAGE_FINSKY.equals(pkg)) {
++                    Log.i(TAG, "shouldBypassTaskPermission: callingUid:" + callingUid
++                            + " matches package " + pkg);
++                    return true;
++                }
++            }
+         }
++        Log.i(TAG, "shouldBypassTaskPermission: callingUid:" + callingUid
++                + " does not match GMS/Finsky");
++        return false;
+     }
+ 
+     public static void dlog(String msg) {
+diff --git a/core/java/com/android/internal/util/extra/PropProviderManager.java b/core/java/com/android/internal/util/extra/PropProviderManager.java
+index 8973e0633..d310ed991 100644
+--- a/core/java/com/android/internal/util/extra/PropProviderManager.java
++++ b/core/java/com/android/internal/util/extra/PropProviderManager.java
+@@ -68,6 +68,15 @@ public final class PropProviderManager {
+         }
+     }
+ 
++    private static boolean isControlKey(String key) {
++        return key.startsWith("spoof")
++                || "DEBUG".equals(key)
++                || "verboseLogs".equals(key)
++                || "RELEASE_DATE".equals(key)
++                || "ESTIMATED_EXPIRY".equals(key)
++                || "RELEASE_TRACK".equals(key);
++    }
++
+     private static class DefaultPropProvider implements IPropProvider {
+         private final Map<String, String> props = new HashMap<>();
+ 
+@@ -122,7 +131,9 @@ public final class PropProviderManager {
+ 
+         private void putProp(String name, String value) {
+             if (name == null || value == null) return;
+-            String field = normalizeKey(name.trim());
++            String key = name.trim();
++            if (isControlKey(key)) return;
++            String field = normalizeKey(key);
+             String trimmed = value.trim();
+             if (field.isEmpty() || trimmed.isEmpty()) return;
+             props.put(field, trimmed);
+diff --git a/core/jni/Android.bp b/core/jni/Android.bp
+index a00a8e4a9..f0214164b 100644
+--- a/core/jni/Android.bp
++++ b/core/jni/Android.bp
+@@ -89,6 +89,7 @@ cc_defaults_for_libandroid_runtime {
+         "android_media_Utils.cpp",
+         "android_os_SystemClock.cpp",
+         "android_os_SystemProperties.cpp",
++        "android_security_virtpif.cpp",
+         "android_text_AndroidCharacter.cpp",
+         "android_text_Hyphenator.cpp",
+         "android_util_AssetManager.cpp",
+diff --git a/core/jni/android_security_virtpif.cpp b/core/jni/android_security_virtpif.cpp
+new file mode 100644
+index 000000000..35a23168e
+--- /dev/null
++++ b/core/jni/android_security_virtpif.cpp
+@@ -0,0 +1,575 @@
++#include <jni.h>
++
++#if defined(__BIONIC__)
++#include <android/log.h>
++#include <fcntl.h>
++#include <linux/futex.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/sysmacros.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cinttypes>
++#include <climits>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace pifvirt {
++struct Config {
++    std::unordered_map<std::string, std::string> propMap;
++    std::vector<std::pair<std::string, std::string>> suffixRules;
++    bool debug = false;
++};
++
++namespace {
++
++constexpr std::string_view kPropertyDirectory = "/dev/__properties__/";
++constexpr uint32_t kPropertyAreaMagic = 0x504f5250;
++constexpr uint32_t kLongPropertyFlag = 1U << 16;
++
++struct PropertyAreaHeader {
++    uint32_t bytesUsed;
++    uint32_t serial;
++    uint32_t magic;
++    uint32_t version;
++    uint32_t reserved[28];
++};
++
++struct InlinePropertyInfo {
++    uint32_t serial;
++    char value[PROP_VALUE_MAX];
++};
++
++static_assert(sizeof(PropertyAreaHeader) == 128);
++static_assert(sizeof(InlinePropertyInfo) == 4 + PROP_VALUE_MAX);
++
++struct Mapping {
++    uintptr_t start = 0;
++    uintptr_t end = 0;
++    int prot = 0;
++    uint64_t offset = 0;
++    std::string path;
++    unsigned devMajor = 0;
++    unsigned devMinor = 0;
++    uint64_t inode = 0;
++    char permLetter = 's';
++    int fd = -1;
++    bool replaced = false;
++};
++
++struct Override {
++    Mapping *mapping = nullptr;
++    uintptr_t offset = 0;
++    std::string name;
++    std::string value;
++    bool wasLong = false;
++    uintptr_t longOffset = 0;
++    size_t longLen = 0;
++};
++
++struct State {
++    explicit State(const Config &cfg) : config(cfg) {}
++    const Config &config;
++    std::vector<Mapping> mappings;
++    std::vector<Override> overrides;
++};
++
++#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, "PIF", __VA_ARGS__)
++#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "PIF", __VA_ARGS__)
++
++struct MapsLine {
++    uintptr_t start = 0;
++    uintptr_t end = 0;
++    uint64_t offset = 0;
++    uint64_t inode = 0;
++    char permissions[5] = {};
++    unsigned devMajor = 0;
++    unsigned devMinor = 0;
++    std::string path;
++};
++
++bool parseMapsLine(const char *line, MapsLine &out) {
++    unsigned long start = 0;
++    unsigned long end = 0;
++    unsigned long long offset = 0;
++    unsigned long long inode = 0;
++    char permissions[5] = {};
++    char device[32] = {};
++    char path[256] = {};
++    if (sscanf(line, "%lx-%lx %4s %llx %31s %llu %255[^\n]", &start, &end, permissions, &offset,
++               device, &inode, path) != 7) {
++        return false;
++    }
++
++    std::string pathname(path);
++    const size_t first = pathname.find_first_not_of(' ');
++    if (first == std::string::npos) {
++        return false;
++    }
++    pathname.erase(0, first);
++
++    unsigned devMajor = 0;
++    unsigned devMinor = 0;
++    if (sscanf(device, "%x:%x", &devMajor, &devMinor) != 2) {
++        return false;
++    }
++
++    out.start = start;
++    out.end = end;
++    out.offset = offset;
++    out.inode = inode;
++    memcpy(out.permissions, permissions, sizeof(out.permissions));
++    out.devMajor = devMajor;
++    out.devMinor = devMinor;
++    out.path = std::move(pathname);
++    return true;
++}
++
++int protFromPermissions(const char *permissions) {
++    int prot = 0;
++    if (permissions[0] == 'r') prot |= PROT_READ;
++    if (permissions[1] == 'w') prot |= PROT_WRITE;
++    if (permissions[2] == 'x') prot |= PROT_EXEC;
++    return prot;
++}
++
++bool parseMappings(std::vector<Mapping> &mappings, const Config &config) {
++    FILE *maps = fopen("/proc/self/maps", "r");
++    if (maps == nullptr) {
++        LOGE("[PROP-VIRT] cannot open /proc/self/maps: %s", strerror(errno));
++        return false;
++    }
++
++    char line[512];
++    while (fgets(line, sizeof(line), maps) != nullptr) {
++        MapsLine entry = {};
++        if (!parseMapsLine(line, entry) ||
++            entry.path.compare(0, kPropertyDirectory.size(), kPropertyDirectory) != 0) {
++            continue;
++        }
++
++        const int prot = protFromPermissions(entry.permissions);
++        if ((prot & PROT_READ) == 0 || entry.start >= entry.end || entry.offset != 0) {
++            continue;
++        }
++
++        auto *header = reinterpret_cast<const PropertyAreaHeader *>(entry.start);
++        const size_t length = entry.end - entry.start;
++        if (length < sizeof(*header) || header->magic != kPropertyAreaMagic ||
++            header->bytesUsed < sizeof(*header) || header->bytesUsed > length) {
++            continue;
++        }
++
++        mappings.push_back(Mapping{
++                entry.start,
++                entry.end,
++                prot,
++                entry.offset,
++                std::move(entry.path),
++                entry.devMajor,
++                entry.devMinor,
++                entry.inode,
++                entry.permissions[3],
++                -1,
++                false,
++        });
++    }
++
++    fclose(maps);
++    if (mappings.empty()) {
++        LOGE("[PROP-VIRT] no valid property areas found");
++        return false;
++    }
++    if (config.debug) {
++        LOGD("[PROP-VIRT] parsed %zu property area mappings", mappings.size());
++    }
++    return true;
++}
++
++Mapping *mappingFor(State &state, const prop_info *info) {
++    const auto address = reinterpret_cast<uintptr_t>(info);
++    for (auto &mapping : state.mappings) {
++        if (address >= mapping.start && address + sizeof(InlinePropertyInfo) <= mapping.end) {
++            return &mapping;
++        }
++    }
++    return nullptr;
++}
++
++const char *overrideFor(const Config &config, std::string_view name) {
++    auto it = config.propMap.find(std::string(name));
++    if (it != config.propMap.end() && !it->second.empty()) {
++        return it->second.c_str();
++    }
++    for (const auto &rule : config.suffixRules) {
++        if (!rule.second.empty() && name.size() >= rule.first.size() &&
++            name.compare(name.size() - rule.first.size(), rule.first.size(), rule.first) == 0) {
++            return rule.second.c_str();
++        }
++    }
++    return nullptr;
++}
++
++void enumerateProperty(void *cookie, const char *name, const char *value, uint32_t serial) {
++    auto *state = static_cast<State *>(cookie);
++    if (name == nullptr) {
++        return;
++    }
++
++    const char *replacement = overrideFor(state->config, name);
++    if (replacement == nullptr) {
++        return;
++    }
++    if (strlen(replacement) >= PROP_VALUE_MAX) {
++        LOGE("[PROP-VIRT] %s override exceeds PROP_VALUE_MAX; skipping", name);
++        return;
++    }
++
++    const prop_info *info = __system_property_find(name);
++    if (info == nullptr) {
++        LOGE("[PROP-VIRT] %s not found; skipping", name);
++        return;
++    }
++    Mapping *mapping = mappingFor(*state, info);
++    if (mapping == nullptr) {
++        LOGE("[PROP-VIRT] %s has no validated owning area; skipping", name);
++        return;
++    }
++
++    Override entry{
++            mapping, reinterpret_cast<uintptr_t>(info) - mapping->start,
++            name,    replacement,
++            false,   0,
++            0,
++    };
++    if ((serial & kLongPropertyFlag) != 0) {
++        LOGE("[PROP-VIRT] %s is long-encoded; demoting to inline", name);
++        const auto infoAddr = reinterpret_cast<uintptr_t>(info);
++        const auto valueAddr = reinterpret_cast<uintptr_t>(value);
++        if (valueAddr >= infoAddr + sizeof(InlinePropertyInfo)) {
++            entry.wasLong = true;
++            entry.longOffset = valueAddr - infoAddr;
++            entry.longLen = strlen(value);
++        }
++    }
++    state->overrides.push_back(std::move(entry));
++}
++
++void enumerateCallback(const prop_info *info, void *cookie) {
++    if (info == nullptr) {
++        return;
++    }
++    __system_property_read_callback(info, enumerateProperty, cookie);
++}
++
++void warmupCallback(const prop_info *, void *) {}
++
++bool preflightOpen(Mapping &mapping) {
++    mapping.fd = open(mapping.path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (mapping.fd < 0) {
++        LOGE("[PROP-VIRT] cannot open %s: %s", mapping.path.c_str(), strerror(errno));
++        return false;
++    }
++
++    struct stat st = {};
++    if (fstat(mapping.fd, &st) != 0) {
++        LOGE("[PROP-VIRT] cannot stat %s: %s", mapping.path.c_str(), strerror(errno));
++        return false;
++    }
++    if (major(st.st_dev) != mapping.devMajor || minor(st.st_dev) != mapping.devMinor ||
++        static_cast<uint64_t>(st.st_ino) != mapping.inode) {
++        LOGE("[PROP-VIRT] %s identity mismatch dev=%u:%u ino=%" PRIu64 " (mapped %u:%u ino=%" PRIu64
++             ")",
++             mapping.path.c_str(), major(st.st_dev), minor(st.st_dev),
++             static_cast<uint64_t>(st.st_ino), mapping.devMajor, mapping.devMinor, mapping.inode);
++        return false;
++    }
++
++    PropertyAreaHeader header = {};
++    const size_t length = mapping.end - mapping.start;
++    const ssize_t read = pread(mapping.fd, &header, sizeof(header), 0);
++    if (read != static_cast<ssize_t>(sizeof(header)) || header.magic != kPropertyAreaMagic ||
++        header.bytesUsed < sizeof(header) || header.bytesUsed > length) {
++        LOGE("[PROP-VIRT] %s failed area header revalidation", mapping.path.c_str());
++        return false;
++    }
++    return true;
++}
++
++bool remapPrivate(Mapping &mapping) {
++    const size_t length = mapping.end - mapping.start;
++    mapping.replaced = true;
++    void *remapped = mmap(reinterpret_cast<void *>(mapping.start), length, PROT_READ | PROT_WRITE,
++                          MAP_FIXED | MAP_PRIVATE, mapping.fd, 0);
++    if (remapped == MAP_FAILED) {
++        LOGE("[PROP-VIRT] private remap failed for %s: %s", mapping.path.c_str(), strerror(errno));
++        return false;
++    }
++    return true;
++}
++
++bool applyOverride(const Mapping &mapping, const Override &override) {
++    const size_t length = mapping.end - mapping.start;
++    if (override.offset + sizeof(InlinePropertyInfo) > length) {
++        return false;
++    }
++
++    auto *info = reinterpret_cast<InlinePropertyInfo *>(mapping.start + override.offset);
++
++    if (override.wasLong) {
++        const size_t residueStart = override.offset + override.longOffset;
++        if (residueStart < override.offset || override.longLen >= length ||
++            residueStart + override.longLen + 1 > length) {
++            return false;
++        }
++        memset(reinterpret_cast<void *>(mapping.start + residueStart), 0, override.longLen + 1);
++    }
++
++    const auto len = static_cast<uint32_t>(override.value.size());
++    const uint32_t oldSerial = __atomic_load_n(&info->serial, __ATOMIC_RELAXED);
++    const uint32_t serialDirty = oldSerial | 1U;
++    __atomic_store_n(&info->serial, serialDirty, __ATOMIC_RELAXED);
++    memset(info->value, 0, sizeof(info->value));
++    memcpy(info->value, override.value.c_str(), len + 1);
++
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++
++    constexpr uint32_t kCounterMask = 0x00ffffffU & ~kLongPropertyFlag;
++    const uint32_t lenFlags = (len << 24) & 0xff000000U;
++    const uint32_t visible = lenFlags | ((serialDirty + 1U) & kCounterMask);
++    __atomic_store_n(&info->serial, visible, __ATOMIC_RELAXED);
++    syscall(SYS_futex, &info->serial, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
++
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    const uint32_t hidden = lenFlags | ((serialDirty & ~1U) & kCounterMask);
++    __atomic_store_n(&info->serial, hidden, __ATOMIC_RELAXED);
++    return true;
++}
++
++bool verifyMappingsIdentity(const std::vector<Mapping *> &affected) {
++    FILE *maps = fopen("/proc/self/maps", "r");
++    if (maps == nullptr) {
++        LOGE("[PROP-VIRT] cannot reopen /proc/self/maps: %s", strerror(errno));
++        return false;
++    }
++
++    std::vector<Mapping *> pending = affected;
++    bool ok = true;
++    char line[512];
++    while (!pending.empty() && fgets(line, sizeof(line), maps) != nullptr) {
++        MapsLine entry = {};
++        if (!parseMapsLine(line, entry)) {
++            continue;
++        }
++        auto it = std::find_if(pending.begin(), pending.end(),
++                               [&](const Mapping *m) { return m->start == entry.start; });
++        if (it == pending.end()) {
++            continue;
++        }
++        const Mapping &mapping = **it;
++        pending.erase(it);
++
++        const char access[4] = {
++                (mapping.prot & PROT_READ) != 0 ? 'r' : '-',
++                (mapping.prot & PROT_WRITE) != 0 ? 'w' : '-',
++                (mapping.prot & PROT_EXEC) != 0 ? 'x' : '-',
++                '\0',
++        };
++
++        const bool match = entry.end == mapping.end && entry.offset == 0 &&
++                entry.devMajor == mapping.devMajor && entry.devMinor == mapping.devMinor &&
++                entry.inode == mapping.inode && entry.path == mapping.path &&
++                entry.permissions[3] == 'p' && strncmp(entry.permissions, access, 3) == 0;
++        if (!match) {
++            LOGE("[PROP-VIRT] identity check failed for %s: got %s dev=%u:%u ino=%" PRIu64
++                 " path=%s (expected dev=%02x:%02x ino=%" PRIu64 ")",
++                 mapping.path.c_str(), entry.permissions, entry.devMajor, entry.devMinor,
++                 entry.inode, entry.path.c_str(), mapping.devMajor, mapping.devMinor,
++                 mapping.inode);
++            ok = false;
++        }
++    }
++    fclose(maps);
++
++    for (const Mapping *mapping : pending) {
++        LOGE("[PROP-VIRT] VMA at start=%p for %s vanished from /proc/self/maps",
++             reinterpret_cast<void *>(mapping->start), mapping->path.c_str());
++        ok = false;
++    }
++    return ok;
++}
++
++void cleanup(std::vector<Mapping> &mappings) {
++    for (auto &mapping : mappings) {
++        if (mapping.fd >= 0) {
++            close(mapping.fd);
++            mapping.fd = -1;
++        }
++    }
++}
++
++void rollback(std::vector<Mapping> &mappings, const Config &config) {
++    for (auto &mapping : mappings) {
++        if (!mapping.replaced || mapping.fd < 0) continue;
++        const int flags = MAP_FIXED | (mapping.permLetter == 's' ? MAP_SHARED : MAP_PRIVATE);
++        void *restored = mmap(reinterpret_cast<void *>(mapping.start), mapping.end - mapping.start,
++                              mapping.prot, flags, mapping.fd, 0);
++        if (config.debug)
++            LOGD("[PROP-VIRT] rollback %s %s", mapping.path.c_str(),
++                 restored == MAP_FAILED ? "failed" : "ok");
++        if (restored != MAP_FAILED) {
++            mapping.replaced = false;
++        }
++    }
++}
++
++} // namespace
++
++bool install(const Config &config) {
++    State state(config);
++    __system_property_foreach(warmupCallback, nullptr);
++    if (!parseMappings(state.mappings, config)) {
++        return false;
++    }
++    if (__system_property_foreach(enumerateCallback, &state) != 0) {
++        LOGE("[PROP-VIRT] property enumeration failed");
++        return false;
++    }
++    if (state.overrides.empty()) {
++        LOGE("[PROP-VIRT] no configured property rules matched");
++        return false;
++    }
++
++    std::vector<Mapping *> affected;
++    for (const auto &override : state.overrides) {
++        Mapping *mapping = override.mapping;
++        if (mapping == nullptr) {
++            cleanup(state.mappings);
++            return false;
++        }
++        if (std::find(affected.begin(), affected.end(), mapping) == affected.end()) {
++            affected.push_back(mapping);
++        }
++    }
++
++    for (Mapping *mapping : affected) {
++        if (!preflightOpen(*mapping)) {
++            cleanup(state.mappings);
++            return false;
++        }
++    }
++
++    for (Mapping *mapping : affected) {
++        if (!remapPrivate(*mapping)) {
++            rollback(state.mappings, config);
++            cleanup(state.mappings);
++            return false;
++        }
++    }
++
++    for (const auto &override : state.overrides) {
++        if (override.mapping == nullptr || !applyOverride(*override.mapping, override)) {
++            LOGE("[PROP-VIRT] cannot patch %s", override.name.c_str());
++            rollback(state.mappings, config);
++            cleanup(state.mappings);
++            return false;
++        }
++    }
++
++    for (Mapping *mapping : affected) {
++        if (mprotect(reinterpret_cast<void *>(mapping->start), mapping->end - mapping->start,
++                     mapping->prot) != 0) {
++            LOGE("[PROP-VIRT] cannot restore protections on %s: %s", mapping->path.c_str(),
++                 strerror(errno));
++            rollback(state.mappings, config);
++            cleanup(state.mappings);
++            return false;
++        }
++    }
++
++    for (const auto &override : state.overrides) {
++        char value[PROP_VALUE_MAX] = {};
++        const prop_info *info = __system_property_find(override.name.c_str());
++        const int valueLength = __system_property_get(override.name.c_str(), value);
++        auto *expected = reinterpret_cast<const InlinePropertyInfo *>(override.mapping->start +
++                                                                      override.offset);
++        if (reinterpret_cast<const prop_info *>(expected) != info || valueLength < 0 ||
++            override.value != value || expected->value != override.value) {
++            LOGE("[PROP-VIRT] verification failed for %s expected=%p resolved=%p expected=%s "
++                 "actual=%s length=%d",
++                 override.name.c_str(), expected, info, expected->value, value, valueLength);
++            rollback(state.mappings, config);
++            cleanup(state.mappings);
++            return false;
++        }
++    }
++    if (!verifyMappingsIdentity(affected)) {
++        rollback(state.mappings, config);
++        cleanup(state.mappings);
++        return false;
++    }
++
++    cleanup(state.mappings);
++    if (config.debug)
++        LOGD("[PROP-VIRT] installed %zu overrides across %zu areas", state.overrides.size(),
++             affected.size());
++    return true;
++}
++
++} // namespace pifvirt
++
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_android_internal_util_PropImitationHooks_nativeSpoofProperties(JNIEnv *env, jclass,
++                                                                        jobjectArray keysJ,
++                                                                        jobjectArray valuesJ,
++                                                                        jboolean debugJ) {
++    if (keysJ == nullptr || valuesJ == nullptr) return JNI_FALSE;
++    const jsize count = env->GetArrayLength(keysJ);
++    if (count <= 0 || count != env->GetArrayLength(valuesJ)) return JNI_FALSE;
++
++    pifvirt::Config config;
++    config.debug = (debugJ == JNI_TRUE);
++    for (jsize i = 0; i < count; ++i) {
++        jstring kStr = static_cast<jstring>(env->GetObjectArrayElement(keysJ, i));
++        jstring vStr = static_cast<jstring>(env->GetObjectArrayElement(valuesJ, i));
++        if (kStr != nullptr && vStr != nullptr) {
++            const char *k = env->GetStringUTFChars(kStr, nullptr);
++            const char *v = env->GetStringUTFChars(vStr, nullptr);
++            if (k != nullptr && v != nullptr && k[0] != '\0') {
++                std::string key(k);
++                std::string val(v);
++                if (key.size() > 1 && key[0] == '*') {
++                    config.suffixRules.emplace_back(key.substr(1), val);
++                } else if (!val.empty()) {
++                    config.propMap.emplace(std::move(key), std::move(val));
++                }
++            }
++            if (k != nullptr) env->ReleaseStringUTFChars(kStr, k);
++            if (v != nullptr) env->ReleaseStringUTFChars(vStr, v);
++        }
++        if (kStr != nullptr) env->DeleteLocalRef(kStr);
++        if (vStr != nullptr) env->DeleteLocalRef(vStr);
++    }
++
++    return pifvirt::install(config) ? JNI_TRUE : JNI_FALSE;
++}
++#else
++
++extern "C" JNIEXPORT jboolean JNICALL
++Java_com_android_internal_util_PropImitationHooks_nativeSpoofProperties(JNIEnv *, jclass,
++                                                                        jobjectArray, jobjectArray,
++                                                                        jboolean) {
++    return JNI_FALSE;
++}
++
++#endif
+diff --git a/keystore/java/android/security/keystore2/AndroidKeyStoreSpi.java b/keystore/java/android/security/keystore2/AndroidKeyStoreSpi.java
+index ccafc95b4..3694e59b0 100644
+--- a/keystore/java/android/security/keystore2/AndroidKeyStoreSpi.java
++++ b/keystore/java/android/security/keystore2/AndroidKeyStoreSpi.java
+@@ -48,7 +48,6 @@ import android.system.keystore2.ResponseCode;
+ import android.util.Log;
+ 
+ import com.android.internal.annotations.VisibleForTesting;
+-import com.android.internal.util.PropImitationHooks;
+ 
+ import java.io.ByteArrayInputStream;
+ import java.io.IOException;
+@@ -182,8 +181,6 @@ public class AndroidKeyStoreSpi extends KeyStoreSpi {
+ 
+     @Override
+     public Certificate[] engineGetCertificateChain(String alias) {
+-        PropImitationHooks.onEngineGetCertificateChain();
+-
+         KeyEntryResponse response = getKeyMetadata(alias);
+ 
+         if (response == null || response.metadata.certificate == null) {
+-- 
+2.43.0
+

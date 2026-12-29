@@ -16,9 +16,9 @@ release() {
     [[ -n "$device" ]] || { echo "[ERROR] Usage: release <device> [--no-ota|-n]"; return 1; }
 
     echo "[INFO] Starting ROM build for device: ${device}"
-    #breakfast "${device}" || { echo "[ERROR] breakfast failed"; return 1; }
-    #mka installclean || { echo "[ERROR] installclean failed"; return 1; }
-    #mka bacon || { echo "[ERROR] Build failed"; return 1; }
+    breakfast "${device}" || { echo "[ERROR] breakfast failed"; return 1; }
+    mka installclean || { echo "[ERROR] installclean failed"; return 1; }
+    mka bacon || { echo "[ERROR] Build failed"; return 1; }
 
     # Release ROM
     OTA_REPO="mt6897-devs/OTA"
